@@ -1,0 +1,9 @@
+*.xlsx
+*.xls
+.env
+data/
+__pycache__/
+*.pyc
+.DS_Store
+.streamlit/secrets.toml
+.claude/settings.local.json
