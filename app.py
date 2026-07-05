@@ -1,8 +1,20 @@
-import streamlit as st
+"""
+app.py — ממשק Streamlit ל-ClinicOS
+=====================================
+זרימה: בחירת סוג עסק → הזנת שם מרפאה → העלאת Excel → המנוע מסווג
+מטופלים לפי סוג הטיפול ומייצר הודעות מתבניות → טבלה + הורדת Excel +
+שליחה מדורגת בוואטסאפ.
+
+המנוע (message_engine + הקונפיגים) מייצר את ההודעות בעצמו מתבניות —
+ללא Claude API. הנתונים מעובדים בזיכרון בלבד ולא נשמרים.
+"""
+
+from io import BytesIO
+
 import pandas as pd
-from src.excel_reader import read_and_prepare
-from src.segmentation import segment_patients, get_summary
-from src.message_generator import generate_messages
+import streamlit as st
+
+from src.clinic_app import process_uploaded
 from src.utils import build_wa_link
 
 st.set_page_config(page_title="ClinicOS — שימור מטופלים", layout="wide", page_icon="🦷")
@@ -12,99 +24,184 @@ st.markdown(
     <style>
     body { direction: rtl; }
     .stApp { direction: rtl; }
-    .metric-label { font-size: 14px; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
 st.title("🦷 ClinicOS — שימור מטופלים")
-st.caption("זיהוי מטופלים לחזרה ויצירת הודעות וואטסאפ מותאמות אישית")
+st.caption("זיהוי מטופלים לחזרה ויצירת הודעות וואטסאפ מותאמות לפי סוג הטיפול")
 
-# ── Sidebar ──────────────────────────────────────────────────────────────────
+# ── בחירת סוג עסק (לפני הכל) ────────────────────────────────────────────────
+BUSINESS_LABELS = {
+    "מרפאת שיניים": "dental",
+    "קליניקת אסתטיקה": "aesthetics",
+}
+
+business_label = st.radio(
+    "סוג העסק",
+    list(BUSINESS_LABELS.keys()),
+    horizontal=True,
+)
+business_type = BUSINESS_LABELS[business_label]
+
+# ── סרגל צד — פרטי המרפאה ───────────────────────────────────────────────────
 with st.sidebar:
     st.header("הגדרות המרפאה")
     clinic_name = st.text_input("שם המרפאה", placeholder="מרפאת ד״ר כהן")
-    clinic_phone = st.text_input("מספר וואטסאפ עסקי", placeholder="0501234567")
+    clinic_phone = st.text_input(
+        "מספר וואטסאפ עסקי (אופציונלי)",
+        placeholder="0501234567",
+        help="ההודעות נשלחות מהוואטסאפ העסקי של המרפאה ממילא. "
+             "המספר משמש רק ללינק קביעת התור שבתוך ההודעה.",
+    )
     st.divider()
-    st.caption("הנתונים מעובדים בזיכרון בלבד ולא נשמרים.")
+    st.caption("הנתונים מעובדים בזיכרון בלבד ולא נשמרים בשרת.")
 
-# ── File upload ───────────────────────────────────────────────────────────────
+# ── העלאת קובץ ──────────────────────────────────────────────────────────────
 uploaded_file = st.file_uploader("העלה קובץ Excel מהמערכת", type=["xlsx"])
 
+suppression_file = st.file_uploader(
+    "רשימת הסרה (אופציונלי) — מספרים שביקשו לא לקבל הודעות",
+    type=["xlsx", "csv"],
+    help="קובץ עם עמודת טלפון. מטופלים שמספרם כאן יסוננו ולא יקבלו הודעה.",
+)
+
 if uploaded_file and st.button("נתח מטופלים", type="primary", use_container_width=True):
-    if not clinic_name or not clinic_phone:
-        st.error("יש למלא שם מרפאה ומספר וואטסאפ בסרגל הצד לפני הניתוח.")
+    if not clinic_name or not clinic_name.strip():
+        st.error("יש למלא שם מרפאה בסרגל הצד לפני הניתוח.")
         st.stop()
 
-    with st.spinner("קורא את הקובץ..."):
+    with st.spinner("מעבד את הקובץ..."):
         try:
-            df = read_and_prepare(uploaded_file)
+            results, skipped, suppressed_count = process_uploaded(
+                uploaded_file, business_type, clinic_name, clinic_phone,
+                suppression_file=suppression_file,
+            )
         except ValueError as e:
             st.error(str(e))
             st.stop()
 
-    with st.spinner("מסווג מטופלים לסגמנטים..."):
-        df = segment_patients(df)
+    st.session_state["results"] = results
+    st.session_state["skipped"] = skipped
+    st.session_state["suppressed_count"] = suppressed_count
+    st.session_state["send_index"] = 0  # איפוס שליחה מדורגת
 
-    if df.empty:
-        st.info("לא נמצאו מטופלים שעומדים בקריטריוני הסגמנטציה.")
-        st.stop()
-
-    # ── Generate messages ─────────────────────────────────────────────────────
-    progress_bar = st.progress(0, text="מייצר הודעות מותאמות...")
-
-    def update_progress(current, total):
-        progress_bar.progress(current / total, text=f"מייצר הודעה {current} מתוך {total}...")
-
-    df = generate_messages(df, clinic_name, clinic_phone, progress_callback=update_progress)
-    progress_bar.empty()
-
-    st.session_state["results"] = df
-    st.session_state["summary"] = get_summary(df)
-
-# ── Display results ───────────────────────────────────────────────────────────
+# ── הצגת תוצאות ──────────────────────────────────────────────────────────────
 if "results" in st.session_state:
-    df = st.session_state["results"]
-    summary = st.session_state["summary"]
-
-    st.divider()
-    st.subheader("סיכום עסקי")
-
-    cols = st.columns(3)
-    segment_colors = {"לא חזר": "🔵", "ייעוץ פתוח": "🟡", "טיפול המשך": "🟢"}
-
-    for col, (segment, data) in zip(cols, summary.items()):
-        icon = segment_colors.get(segment, "⚪")
-        with col:
-            st.metric(
-                label=f"{icon} {segment}",
-                value=f"{data['count']} מטופלים",
-                delta=f"פוטנציאל: ₪{data['potential']:,}" if data["potential"] > 0 else None,
-            )
+    results = st.session_state["results"]
+    skipped = st.session_state.get("skipped", {})
+    suppressed_count = st.session_state.get("suppressed_count", 0)
 
     st.divider()
 
-    # ── Filter & table ────────────────────────────────────────────────────────
-    segments_available = ["הכל"] + list(df["segment"].unique())
-    selected = st.selectbox("סנן לפי סגמנט", segments_available)
+    if suppressed_count:
+        st.warning(f"🔕 סוננו {suppressed_count} מטופלים שברשימת ההסרה — לא תישלח אליהם הודעה.")
 
-    display_df = df if selected == "הכל" else df[df["segment"] == selected]
+    if not results:
+        st.info("לא נמצאו מטופלים שעומדים בקריטריונים לפנייה.")
+    else:
+        results_df = pd.DataFrame(results)
 
-    for _, row in display_df.iterrows():
-        with st.expander(
-            f"{row.get('שם פרטי', '')} {row.get('שם משפחה', '')}  |  "
-            f"{row.get('סוג טיפול', '')}  |  {row['segment']}  |  "
-            f"{round(row['months_since_visit'], 1)} חודשים"
-        ):
-            st.text_area("הודעה מוכנה", value=row["message"], height=150, key=f"msg_{_}")
+        # ── מטריקות ──────────────────────────────────────────────────────────
+        st.subheader("סיכום")
+        total = len(results_df)
+        seg_counts = results_df["segment"].value_counts()
 
-            wa_link = build_wa_link(row.get("טלפון", ""), row["message"])
-            col1, col2 = st.columns(2)
-            with col1:
-                st.code(row["message"], language=None)
-            with col2:
-                if wa_link:
-                    st.link_button("📲 פתח וואטסאפ", url=wa_link, use_container_width=True)
-                else:
-                    st.warning("מספר טלפון לא תקין")
+        cols = st.columns(len(seg_counts) + 1)
+        with cols[0]:
+            st.metric("👥 סה״כ לפנייה", f"{total}")
+        for col, (segment, count) in zip(cols[1:], seg_counts.items()):
+            with col:
+                st.metric(segment, f"{count}")
+
+        # ── דילוגים ──────────────────────────────────────────────────────────
+        total_skipped = sum(len(rows) for rows in skipped.values())
+        if total_skipped:
+            with st.expander(f"⚠️ דילגנו על {total_skipped} שורות — לחץ לפירוט"):
+                for category, rows in skipped.items():
+                    st.markdown(f"**{category}** — {len(rows)} שורות")
+                    # מציגים עד 10 דוגמאות לכל קטגוריה
+                    for detail in rows[:10]:
+                        st.caption(f"• {detail}")
+
+        st.divider()
+
+        # ── סינון + טבלה ─────────────────────────────────────────────────────
+        st.subheader("טבלת הודעות")
+        segments_available = ["הכל"] + list(seg_counts.index)
+        selected = st.selectbox("סנן לפי סגמנט", segments_available)
+
+        display_df = (
+            results_df if selected == "הכל"
+            else results_df[results_df["segment"] == selected]
+        )
+
+        # עמודת לינק wa.me לשליחה למטופל (יוצא מהוואטסאפ של המרפאה)
+        table = display_df.copy()
+        table["wa.me"] = table.apply(
+            lambda r: build_wa_link(r["phone"], r["message"]), axis=1
+        )
+        table = table.rename(columns={
+            "name": "שם", "phone": "טלפון", "treatment": "טיפול",
+            "months": "חודשים", "segment": "סגמנט", "message": "הודעה",
+        })
+        st.dataframe(
+            table[["שם", "טלפון", "טיפול", "חודשים", "סגמנט", "הודעה", "wa.me"]],
+            use_container_width=True,
+            hide_index=True,
+            column_config={"wa.me": st.column_config.LinkColumn("שלח", display_text="📲 שלח")},
+        )
+
+        # ── הורדת Excel ──────────────────────────────────────────────────────
+        buffer = BytesIO()
+        display_df.to_excel(buffer, index=False, engine="openpyxl")
+        st.download_button(
+            "⬇️ הורד את הטבלה כ-Excel",
+            data=buffer.getvalue(),
+            file_name="הודעות_מוכנות.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+
+        st.divider()
+
+        # ── שליחה מדורגת ─────────────────────────────────────────────────────
+        st.subheader("📲 שליחה מדורגת")
+        st.caption(
+            "שולחים הודעה אחת בכל פעם כדי לא להיחסם בוואטסאפ. "
+            "פתחו את וואטסאפ Web עם המספר העסקי של המרפאה, ולחצו 'שלח ועבור לבא'."
+        )
+
+        send_rows = [r for r in results if build_wa_link(r["phone"], r["message"])]
+        send_total = len(send_rows)
+        idx = st.session_state.get("send_index", 0)
+
+        if idx < send_total:
+            row = send_rows[idx]
+            wa_link = build_wa_link(row["phone"], row["message"])
+
+            st.info(f"**{row['name']}** | {row['segment']} | {row['phone']}")
+            st.code(row["message"], language=None)
+            st.progress(idx / send_total, text=f"נשלחו {idx} מתוך {send_total}")
+
+            c_send, c_skip, c_reset = st.columns([2, 1, 1])
+            with c_send:
+                st.link_button(
+                    f"📲 שלח ועבור לבא ({idx + 1}/{send_total})",
+                    url=wa_link,
+                    use_container_width=True,
+                )
+            with c_skip:
+                if st.button("דלג ►", use_container_width=True):
+                    st.session_state["send_index"] = idx + 1
+                    st.rerun()
+            with c_reset:
+                if st.button("התחל מחדש", use_container_width=True):
+                    st.session_state["send_index"] = 0
+                    st.rerun()
+        else:
+            st.success(f"✅ סיום! עברת על כל {send_total} ההודעות.")
+            if st.button("התחל מחדש"):
+                st.session_state["send_index"] = 0
+                st.rerun()
